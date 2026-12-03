@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-ergo-nvfp4"
+version = "0.1.0"
+description = "Native NVFP4 routed experts for Ergo in the vllm/vllm-openai:amazon-fmr-ergo image"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+ergo_nvfp4 = "vllm_ergo_nvfp4:register"
+
+[tool.setuptools]
+packages = ["vllm_ergo_nvfp4"]
