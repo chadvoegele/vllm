@@ -51,6 +51,9 @@ from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+    TrtLlmNvFp4ExpertsBase,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
@@ -63,7 +66,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMxFp8Config,
+    ModelOptNvFp4FusedMoE,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -85,7 +91,7 @@ from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     SupportsEagle3,
 )
-from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.models.utils import WeightsMapper, sequence_parallel_chunk
 from vllm.models.ergo.ops import (
     expert_rmsnorm_weighted_sum,
     qk_norm_rope,
@@ -107,7 +113,10 @@ from vllm.transformers_utils.configs.ergo import ErgoConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_EXPERT_SLAB_RE = re.compile(r"(.+\.feed_forward\.(up_proj|down_proj))\[(\d+):(\d+)\]")
+_EXPERT_SLAB_RE = re.compile(
+    r"(.+\.feed_forward\.(up_proj|down_proj))"
+    r"(_weight_scale_2|_weight_scale|_input_scale)?\[(\d+):(\d+)\]"
+)
 _EXPERT_WHOLE_RE = re.compile(r"(.+\.feed_forward)\.(up_proj|down_proj)(_scale)?$")
 # Shared-expert checkpoint tensors under `feed_forward.` and their MegaMoE
 # shard; None is the norm scale.
@@ -673,10 +682,13 @@ class ErgoMoEFeedForward(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        if not isinstance(experts, (DeepGemmExperts, MarlinExperts, TritonExperts)):
+        if not isinstance(
+            experts,
+            (DeepGemmExperts, MarlinExperts, TritonExperts, TrtLlmNvFp4ExpertsBase),
+        ):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Marlin or Triton experts; got "
+                "DeepGEMM, Marlin, Triton or TRTLLM NVFP4 experts; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
@@ -954,6 +966,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
 
 class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     _is_prequant_experts: bool = False
+    # Checkpoint names for `quantized_layers`; load_weights maps tensors itself.
+    hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"layers.": "model.layers."})
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -1059,9 +1073,10 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Expert slabs holding none of this rank's experts are never read."""
         slab = _EXPERT_SLAB_RE.fullmatch(name)
-        if slab is None:
+        # NVFP4 input scales may be global over all experts.
+        if slab is None or slab.group(3) == "_input_scale":
             return False
-        first, end = int(slab.group(3)), int(slab.group(4))
+        first, end = int(slab.group(4)), int(slab.group(5))
         return not any(
             first <= logical < end for _, _, logical in self._initial_local_slots()
         )
@@ -1089,8 +1104,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
                 loaded |= self._load_expert_slab(
                     slab.group(1).rsplit(".", 1)[0],
                     slab.group(2),
-                    int(slab.group(3)),
+                    int(slab.group(4)),
                     weight,
+                    slab.group(3),
                 )
                 continue
             whole = _EXPERT_WHOLE_RE.fullmatch(name)
@@ -1195,11 +1211,18 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         return f"{layer}.feed_forward.experts.{param_name}"
 
     def _load_expert_slab(
-        self, feed_forward_name: str, leaf: str, first: int, slab: torch.Tensor
+        self,
+        feed_forward_name: str,
+        leaf: str,
+        first: int,
+        slab: torch.Tensor,
+        field: str | None = None,
     ) -> set[str]:
-        """Load the logical experts `first`.. of a `[num, in, out]` slab into
-        every physical expert that replicates them; the experts' weight loader
-        keeps only the local ones."""
+        """Load the logical experts `first`.. of a BF16 `[num, in, out]` slab,
+        or of an NVFP4 `field` slab (`[num, out, ...]`, `[num]` for per-expert
+        scales), into every physical expert that replicates them; the experts'
+        weight loader keeps only the local ones (and all input scales when
+        they are global)."""
         experts = self.get_submodule(f"{feed_forward_name}.experts")
         if isinstance(experts, DeepGemmMegaMoEExperts):
             return {
@@ -1207,15 +1230,31 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
                 for name in load_mxfp8_expert_slab(experts, leaf, first, slab)
             }
         routed_experts = experts.routed_experts
-        param_name, shard_id = (
-            ("w13_weight", "w1") if leaf == "up_proj" else ("w2_weight", "w2")
-        )
+        nvfp4 = isinstance(routed_experts.quant_method, ModelOptNvFp4FusedMoE)
+        if field is not None and not nvfp4:
+            raise ValueError(
+                f"Unexpected {feed_forward_name}.{leaf}{field} slab: its routed "
+                "experts are not NVFP4 in quantized_layers"
+            )
+        shard_id, base = ("w1", "w13") if leaf == "up_proj" else ("w2", "w2")
+        param_name = f"{base}_{(field or '_weight').removeprefix('_')}"
         param = getattr(routed_experts, param_name)
-        for physical, _, logical in self._initial_local_slots():
+        if nvfp4:
+            moe = self._first_moe()
+            assert moe is not None
+            slots = enumerate(
+                EplbState.build_initial_global_physical_to_logical_map(
+                    moe.n_logical_experts, moe.n_redundant_experts
+                )
+            )
+        else:
+            slots = ((p, logical) for p, _, logical in self._initial_local_slots())
+        for physical, logical in slots:
             if first <= logical < first + slab.shape[0]:
+                expert = slab[logical - first]
                 param.weight_loader(
                     param,
-                    slab[logical - first].t(),
+                    expert if nvfp4 else expert.t(),
                     param_name,
                     shard_id=shard_id,
                     expert_id=physical,
